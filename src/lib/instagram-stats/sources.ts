@@ -88,19 +88,19 @@ const apify: Source = {
 //   },
 };
 
-// ---- The checker: first choice. One run gives all five numbers, so nothing else runs when it answers ----
+// ---- The checker: last resort. On Apify's free plan it gives views, likes and comments only, and it is the only source that says a post is gone ----
 const CHECKER = createBatcher<any>(
   config.batchWindowMs,
   25,
-  async (urls) => match(urls, await runActor('instagram-data-api~instagram-reel-views-checker', { urls, returnWithinSecs: 75 }, urls.length, '1.0.27'), (it) => it.shortCode ?? (it.error && typeof it.input === 'string' ? codeOf(it.input.split(/[?#]/)[0]) : undefined), codeOf), // Only an error row may go by its input: numbers need the post's own ID.
-  'The first source returned no result for this link',
+  async (urls) => match(urls, await runActor('instagram-data-api~instagram-reel-views-checker', { urls, returnWithinSecs: 75 }, urls.length, 'latest'), (it) => it.shortCode ?? (it.error && typeof it.input === 'string' ? codeOf(it.input.split(/[?#]/)[0]) : undefined), codeOf), // Only an error row may go by its input: numbers need the post's own ID. 'latest', because this actor keeps one build and deletes old ones (1.0.27 and 1.0.48 are gone).
+  'The last backup source returned no result for this link',
 );
 const checker: Source = {
   ready: apifyReady,
   post: async (link) => {
     const it = await CHECKER(link.url);
     if (it.error === 'not_found') throw new PostNotFound('This post could not be found. It may be private or deleted');
-    if (it.error) throw new Error('The first source could not read this post');
+    if (it.error) throw new Error('The last backup source could not read this post');
     const isVideo = link.kind === 'reel' || it.type === 'reel' || it.type === 'video' || it.productType === 'clips';
     const off = it.likesHidden === true;
     // Failing here starts the backups, because a gap on a number we expect is a failure and not an answer. Photos and carousels often lack views and shares, so those gaps are accepted.
@@ -120,13 +120,14 @@ const checker: Source = {
         ...(optional(it.saves) && { saves: optional(it.saves) }),
       },
     };
-    if (missing.length) throw new PartialAnswer(`The first source returned no ${missing.join(', ')} for this link`, answer);
+    if (missing.length) throw new PartialAnswer(`The last backup source returned no ${missing.join(', ')} for this link`, answer);
     return answer;
   },
 };
 
-// ---- Third-party actors: the only source of shares and reposts. They can lag on busy posts ----
-function actorSource(actor: string, build: string): Source {
+// ---- Third-party actors: the only source of shares and reposts on the free plan. They can lag on busy posts ----
+// `checkGaps`: for the source that runs first. A gap on a number we expect fails it (keeping what it gave), so the backups fill the gap.
+function actorSource(actor: string, build: string, checkGaps = false): Source {
   const lookup = createBatcher<any>(config.batchWindowMs, 25, async (urls) => match(urls, await runActor(actor, { postUrls: urls }, urls.length, build), (it) => it.code, codeOf), 'No result for this link (private or deleted post?)');
   const lag = { mayLag: true };
   return {
@@ -135,19 +136,29 @@ function actorSource(actor: string, build: string): Source {
       const it = await lookup(link.url);
       const m = it.metrics ?? {};
       const likesOff = it.like_and_view_counts_disabled === true; // A count flagged as hidden isn't real, even if a 0 came with it.
-      return {
+      const sharesOff = it.share_count_disabled === true;
+      const answer: SourceAnswer = {
         owner: it.user?.username,
         type: it.product_type,
         posted: seconds(it.taken_at),
         counts: {
           likes: likesOff ? hidden('like') : count(m.like_count, NOT_READ, lag),
           comments: count(m.comment_count, NOT_READ, lag),
-          shares: it.share_count_disabled === true ? hidden('share') : count(m.share_count, NOT_RETURNED('share'), lag),
+          shares: sharesOff ? hidden('share') : count(m.share_count, NOT_RETURNED('share'), lag),
           reposts: count(m.repost_count, NOT_RETURNED('repost'), lag),
           ...(likesOff ? { views: hidden('view') } : optional(m.play_count, lag) && { views: optional(m.play_count, lag) }),
           ...(optional(m.save_count, lag) && { saves: optional(m.save_count, lag) }),
         },
       };
+      if (checkGaps) {
+        // Same rule as the checker had when it ran first. Photos and carousels often lack views and shares, so those gaps are accepted.
+        const isVideo = link.kind === 'reel' || link.kind === 'tv' || /clips|reel|video|igtv/i.test(String(it.product_type ?? '')); // Same video types as service.ts VIDEO_TYPES.
+        const needed = [['comments', m.comment_count], ...(likesOff ? [] : [['likes', m.like_count]]), ...(isVideo ? [...(sharesOff ? [] : [['shares', m.share_count]]), ['reposts', m.repost_count], ...(likesOff ? [] : [['views', m.play_count]])] : [])];
+        const missing = needed.filter(([, v]) => parseCount(v) === undefined).map(([name]) => name);
+        if (!it.product_type) missing.push('post type'); // Without it, a video could pass as a photo and its gaps as normal.
+        if (missing.length) throw new PartialAnswer(`The first source returned no ${missing.join(', ')} for this link`, answer);
+      }
+      return answer;
     },
   };
 }
@@ -180,16 +191,17 @@ export const SOURCES: Record<string, Source> = {
   // scrapecreators: sc,
   // Third-party actors stay on a known version, so a change on their side can't reach us unnoticed.
   postdetails: actorSource('data-slayer~instagram-post-details', '1.0.37'),
-  postmetrics: actorSource('patient_discovery~instagram-reel-analytics-by-url', '1.0.6'),
+  postmetrics: actorSource('patient_discovery~instagram-reel-analytics-by-url', '1.0.6', true),
 };
 
 // `first` runs alone. Only if it fails do the backups run: each list is a job, all jobs run together, and in a list the next source only runs if one fails.
 // PARKED: scrapecreators, PARKED: followers
 // export const ROUTE = { post: [['apify', 'scrapecreators'], ['postdetails', 'postmetrics']], account: ['scrapecreators', 'apify'] };
-export const ROUTE = { first: 'checker', backup: [['apify'], ['postdetails', 'postmetrics']] };
-// Live sources first, so an actor's number is only used if nothing live answered.
+// On Apify's free plan (no subscription, Dec 2026), postmetrics gives all five numbers on a reel for $0.0045, and the checker only three for $0.00295.
+export const ROUTE = { first: 'postmetrics', backup: [['apify'], ['postdetails', 'checker']] };
+// Which number wins when several sources answered. Live sources first, so an actor's number is only used if nothing live answered. Not the run order: that is ROUTE.
 // PARKED: scrapecreators
 // export const TRUST = ['apify', 'scrapecreators', 'postdetails', 'postmetrics'];
 export const TRUST = ['checker', 'apify', 'postdetails', 'postmetrics'];
-// The most one link can cost from each source, on Apify's free plan as of 5 Nov 2026. It feeds the daily limit, so it errs high.
-export const COST_USD: Record<string, number> = { checker: 0.0011, apify: 0.0027, postdetails: 0.0045, postmetrics: 0.0045 };
+// The most one link can cost from each source, on Apify's free plan as of 2 Dec 2026 (start fee included). It feeds the daily limit, so it errs high.
+export const COST_USD: Record<string, number> = { checker: 0.00295, apify: 0.0027, postdetails: 0.0045, postmetrics: 0.0045 };

@@ -4,6 +4,7 @@ import { createLimiter } from './queue';
 import { config } from './config';
 import { parseLink } from './links';
 import { resolve, scrape } from './scrape';
+import { ROUTE } from './sources';
 import { RefusedLink, type Link, type Report } from './types';
 import { numbersOf, type FetchKind, type LinkRecord, type RunSummary, type StatsStore } from './store';
 
@@ -396,7 +397,7 @@ export function createStatsService({ store, scrapeFn = scrape, resolveLink = res
         else if (answer.outcome === 'failed') summary.failed++;
         const names = answer.report.sources.filter((s) => !s.error).map((s) => s.name);
         names.forEach((n) => (summary.sources[n] = (summary.sources[n] ?? 0) + 1));
-        if (answer.report.sources.some((s) => s.name !== 'checker')) summary.backupLinks++;
+        if (answer.report.sources.some((s) => s.name !== ROUTE.first)) summary.backupLinks++;
       } catch (e) {
         summary.unfinished--;
         summary.failed++;

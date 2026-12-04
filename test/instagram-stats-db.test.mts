@@ -23,13 +23,19 @@ const CODE = 'DZN3mhZBQ_Q';
 const REEL = `https://www.instagram.com/reel/${CODE}/`;
 const BRIEF = '10000000-0000-4000-8000-0000000000aa';
 const PLAN = '20000000-0000-4000-8000-0000000000aa';
-const CHECKED = { shortCode: CODE, ownerUsername: 'owner1', type: 'reel', productType: 'clips', likes: 127, comments: 16, shares: 44, reposts: 5, views: 7497 };
+// One post's numbers, written flat so tests can change one field. `asReply` turns them into what the first source (postmetrics) sends.
+const POST = { shortCode: CODE, ownerUsername: 'owner1', productType: 'clips', likes: 127, comments: 16, shares: 44, reposts: 5, views: 7497 } as Record<string, any>;
+const asReply = (p: Record<string, any>) => ({ code: p.shortCode, user: { username: p.ownerUsername }, product_type: p.productType, taken_at: 1764000000, metrics: { like_count: p.likes, comment_count: p.comments, share_count: p.shares, repost_count: p.reposts, play_count: p.views }, ...(p.likesHidden && { like_and_view_counts_disabled: true }) });
 let net: MockNet;
 let store: ReturnType<typeof createSupabaseStore>;
 let alerts: string[];
 let service: ReturnType<typeof createStatsService>;
 const actors = () => net.get('https://api.apify.com');
-const checked = (body: unknown = [CHECKED], status = 200) => actors().intercept({ path: /reel-views-checker/, method: 'POST' }).reply(status, body);
+const FIRST = /patient_discovery/; // ROUTE.first: postmetrics.
+/** The first source's reply. A list is posts in the flat form above; anything else (an error body) goes as is. */
+const firstReplies = (body: unknown = [POST], status = 200) => actors().intercept({ path: FIRST, method: 'POST' }).reply(status, Array.isArray(body) ? body.map(asReply) : body);
+/** The first source answering every link it is asked about, for runs that fetch several links. */
+const firstAnswersAll = (p: Record<string, any> = POST) => actors().intercept({ path: FIRST, method: 'POST' }).reply(200, ({ body }: { body: string }) => JSON.parse(body).postUrls.map((u: string) => asReply({ ...p, shortCode: u.split('/').filter(Boolean).pop() }))).persist();
 const paid = () => net.count(/api\.apify\.com/);
 const fresh = () => {
   store = createSupabaseStore(db);
@@ -119,8 +125,8 @@ test('reading never pays, never creates a record, and says when a link can never
 });
 
 test('the first fetch counts as automatic, a real 0 stays 0, and reopening costs nothing', { skip }, async () => {
-  checked([{ ...CHECKED, reposts: 0 }]);
-  const [line] = await ask(service, [REEL]);
+  firstReplies([{ ...POST, reposts: 0 }]);
+  const line = (await ask(service, [REEL])).at(-1); // The final line: with an actor first, earlier lines leave out numbers a live backup could still replace.
   assert.equal(line.metrics.reposts.value, 0);
   assert.equal(line.metrics.views.value, 7497);
   const saved = await row();
@@ -129,15 +135,19 @@ test('the first fetch counts as automatic, a real 0 stays 0, and reopening costs
   assert.equal(saved.claim_token, null);
   assert.equal(saved.history[0].kind, 'first');
   assert.equal(paid(), 1);
+  // Only the first source ran, so only its most-per-link cost was set against the daily limit.
+  const spend = (await db.from('instagram_stats_spend').select('usd')).data as any[];
+  assert.deepEqual(spend.map((s) => Number(s.usd)), [0.0045]);
   const [again] = await ask(fresh(), [REEL.replace('/reel/', '/p/')]);
+  console.log("DBG", JSON.stringify(await ask(fresh(), [REEL.replace("/reel/", "/p/")])));
   assert.equal(paid(), 1);
   assert.ok(again.savedAt);
   assert.equal(again.metrics.reposts.value, 0);
 });
 
 test('a count the owner hid is flagged as hidden, fresh and when read back from storage', { skip }, async () => {
-  checked([{ ...CHECKED, likes: 0, likesHidden: true }]);
-  const [line] = await ask(service, [REEL]);
+  firstReplies([{ ...POST, likes: 0, likesHidden: true }]);
+  const line = (await ask(service, [REEL])).at(-1); // The final line: with an actor first, earlier lines leave out numbers a live backup could still replace.
   assert.equal(line.metrics.likes.value, null);
   assert.equal(line.metrics.likes.hidden, true);
   assert.equal(line.metrics.views.hidden, true); // Hiding likes on Instagram hides the view count too.
@@ -149,7 +159,7 @@ test('a count the owner hid is flagged as hidden, fresh and when read back from 
 
 test('views, shares and reposts missing on a photo are marked as not shown', { skip }, async () => {
   const PHOTO = `https://www.instagram.com/p/${CODE}/`;
-  checked([{ ...CHECKED, type: 'photo', productType: undefined, views: undefined, shares: undefined, reposts: undefined }]);
+  firstReplies([{ ...POST, productType: 'feed', views: undefined, shares: undefined, reposts: undefined }]); // 'feed' is Instagram's type for a photo.
   const line = (await ask(service, [PHOTO])).at(-1); // The final line: earlier ones are partial while the fetch runs.
   assert.equal(line.done, true);
   assert.equal(line.metrics.likes.value, 127);
@@ -161,10 +171,10 @@ test('views, shares and reposts missing on a photo are marked as not shown', { s
 });
 
 test('no scraper name reaches a person, whatever fails', { skip }, async () => {
-  checked({ error: { message: 'apify token SECRET-APIFY' } }, 400);
+  firstReplies({ error: { message: 'apify token SECRET-APIFY' } }, 400);
   actors().intercept({ path: /instagram-scraper/, method: 'POST' }).reply(400, { error: { message: 'apify broke' } });
   actors().intercept({ path: /data-slayer/, method: 'POST' }).reply(400, { error: { message: 'data-slayer broke' } });
-  actors().intercept({ path: /patient_discovery/, method: 'POST' }).reply(400, { error: { message: 'x' } });
+  actors().intercept({ path: /reel-views-checker/, method: 'POST' }).reply(400, { error: { message: 'checker broke' } });
   const lines = await ask(service, [REEL]);
   const text = JSON.stringify(lines);
   assert.ok(!/apify|checker|data-slayer|patient_discovery|SECRET|postdetails|postmetrics/i.test(text), text);
@@ -172,9 +182,9 @@ test('no scraper name reaches a person, whatever fails', { skip }, async () => {
 });
 
 test('Refresh pays again and updates the numbers without counting as automatic', { skip }, async () => {
-  checked();
+  firstReplies();
   await ask(service, [REEL]);
-  checked([{ ...CHECKED, likes: 200 }]);
+  firstReplies([{ ...POST, likes: 200 }]);
   const [line] = await ask(service, [REEL], refresh());
   assert.equal(line.metrics.likes.value, 200);
   const saved = await row();
@@ -184,11 +194,11 @@ test('Refresh pays again and updates the numbers without counting as automatic',
 });
 
 test('a Refresh resumed with the same start never pays twice, and a link that never ran still gets refreshed', { skip }, async () => {
-  checked();
+  firstReplies();
   await ask(service, [REEL]);
   const since = refresh();
   await new Promise((r) => setTimeout(r, 15));
-  checked([{ ...CHECKED, likes: 200 }]);
+  firstReplies([{ ...POST, likes: 200 }]);
   await ask(service, [REEL], since);
   assert.equal(paid(), 2);
   const [resumed] = await ask(service, [REEL], since);
@@ -197,9 +207,9 @@ test('a Refresh resumed with the same start never pays twice, and a link that ne
 });
 
 test('a failed fetch keeps the good numbers, says so, and waits before another automatic try', { skip }, async () => {
-  checked();
+  firstReplies();
   await ask(service, [REEL]);
-  checked({ error: { message: 'no' } }, 400);
+  firstReplies({ error: { message: 'no' } }, 400);
   const [line] = await ask(service, [REEL], refresh());
   assert.equal(line.metrics.likes.value, 127);
   assert.match(line.warning, /Some numbers missing/);
@@ -210,15 +220,15 @@ test('a failed fetch keeps the good numbers, says so, and waits before another a
 });
 
 test('a link that just failed is not paid for again on another ask, but Refresh tries', { skip }, async () => {
-  checked({ error: { message: 'no' } }, 400);
+  firstReplies({ error: { message: 'no' } }, 400);
   const [first] = await ask(service, [REEL]);
   assert.match(first.error, /Please retry/);
   const count = paid();
   const [second] = await ask(service, [REEL]);
   assert.equal(paid(), count);
   assert.match(second.error, /Please retry/);
-  checked();
-  const [third] = await ask(service, [REEL], refresh());
+  firstReplies();
+  const third = (await ask(service, [REEL], refresh())).at(-1); // The final line: with an actor first, earlier lines leave out numbers a live backup could still replace.
   assert.equal(third.metrics.likes.value, 127);
   const saved = await row();
   assert.equal(saved.fail_count, 0);
@@ -238,33 +248,57 @@ test('failures wait longer each time, and five in a row stop automatic tries', {
   assert.deepEqual(waits, [30, 60, 120, 240, 480]);
 });
 
-test('a post not found costs no backup, gets one more try a day later, then only a person can try', { skip }, async () => {
-  checked([{ input: REEL, error: 'not_found' }]);
+// The first source can't tell a missing post from a failed read, so the backups run until the checker, the only source that can, says so.
+const notFoundEverywhere = () => {
+  firstReplies([]);
+  actors().intercept({ path: /instagram-scraper/, method: 'POST' }).reply(200, []);
+  actors().intercept({ path: /data-slayer/, method: 'POST' }).reply(200, []);
+  actors().intercept({ path: /reel-views-checker/, method: 'POST' }).reply(200, [{ input: REEL, error: 'not_found' }]);
+};
+test('a post not found gets one more try a day later, then only a person can try', { skip }, async () => {
+  notFoundEverywhere();
   const [first] = await ask(service, [REEL]);
   assert.match(first.error, /not found/);
-  assert.equal(paid(), 1);
+  assert.equal(paid(), 4);
   let saved = await row();
   assert.ok(new Date(saved.retry_after).getTime() - Date.now() > 23 * 3600_000);
   assert.equal(saved.gave_up, false);
   await ask(service, [REEL]);
-  assert.equal(paid(), 1);
+  assert.equal(paid(), 4);
   await set({ last_failed_at: hoursAgo(25), retry_after: hoursAgo(1), started_at: null });
-  checked([{ input: REEL, error: 'not_found' }]);
+  notFoundEverywhere();
   await ask(service, [REEL]);
-  assert.equal(paid(), 2);
+  assert.equal(paid(), 8);
   saved = await row();
   assert.equal(saved.gave_up, true);
   await set({ last_failed_at: hoursAgo(100), retry_after: hoursAgo(50) });
   await ask(service, [REEL]);
-  assert.equal(paid(), 2);
+  assert.equal(paid(), 8);
+});
+
+test('a not-found from the checker does not mark a post apify answered as not found, or make it wait a day', { skip }, async () => {
+  firstReplies({ error: { message: 'down' } }, 400);
+  actors().intercept({ path: /instagram-scraper/, method: 'POST' }).reply(200, [{ shortCode: CODE, ownerUsername: 'owner1', likesCount: 127, commentsCount: 16, videoPlayCount: 7497 }]);
+  actors().intercept({ path: /data-slayer/, method: 'POST' }).reply(400, { error: { message: 'down' } });
+  actors().intercept({ path: /reel-views-checker/, method: 'POST' }).reply(200, [{ input: REEL, error: 'not_found' }]);
+  const [line] = await ask(service, [REEL]);
+  net.assertAllUsed();
+  assert.equal(line.metrics.likes.value, 127);
+  assert.equal(line.error, undefined);
+  assert.doesNotMatch(line.warning ?? '', /not found/i);
+  const saved = await row();
+  assert.doesNotMatch(saved.last_error ?? '', /not found/i);
+  assert.equal(saved.gave_up, false);
+  assert.ok(new Date(saved.retry_after).getTime() - Date.now() < 23 * 3600_000, 'a missing number is retried soon, not after a day');
+  assert.equal(saved.report.metrics.likes.value, 127);
 });
 
 test('an all-zero reply never replaces real numbers, and counts as an attempt until a person has to look', { skip }, async () => {
-  checked();
+  firstReplies();
   await ask(service, [REEL]);
-  const zero = { ...CHECKED, likes: 0, comments: 0, shares: 0, reposts: 0, views: 0 };
+  const zero = { ...POST, likes: 0, comments: 0, shares: 0, reposts: 0, views: 0 };
   for (let i = 1; i <= 3; i++) {
-    checked([zero]);
+    firstReplies([zero]);
     const [line] = await ask(service, [REEL], refresh());
     assert.equal(line.metrics.likes.value, 127);
     assert.match(line.warning, /all zeros/);
@@ -278,15 +312,15 @@ test('an all-zero reply never replaces real numbers, and counts as an attempt un
 });
 
 test('a sharp drop is held once, then accepted when a second fetch agrees', { skip }, async () => {
-  checked();
+  firstReplies();
   await ask(service, [REEL]);
-  const low = { ...CHECKED, views: 1000 };
-  checked([low]);
+  const low = { ...POST, views: 1000 };
+  firstReplies([low]);
   const [held] = await ask(service, [REEL], refresh());
   assert.equal(held.metrics.views.value, 7497);
   assert.match(held.warning, /changed sharply/);
   await new Promise((r) => setTimeout(r, 5));
-  checked([{ ...low, views: 1010 }]);
+  firstReplies([{ ...low, views: 1010 }]);
   const [accepted] = await ask(service, [REEL], refresh());
   assert.equal(accepted.metrics.views.value, 1010);
   const saved = await row();
@@ -295,10 +329,10 @@ test('a sharp drop is held once, then accepted when a second fetch agrees', { sk
 });
 
 test('a partial first answer is kept, not counted, and flagged', { skip }, async () => {
-  checked([{ ...CHECKED, shares: undefined, reposts: undefined }]);
+  firstReplies([{ ...POST, shares: undefined, reposts: undefined }]);
   actors().intercept({ path: /instagram-scraper/, method: 'POST' }).reply(200, []);
   actors().intercept({ path: /data-slayer/, method: 'POST' }).reply(200, []);
-  actors().intercept({ path: /patient_discovery/, method: 'POST' }).reply(200, []);
+  actors().intercept({ path: /reel-views-checker/, method: 'POST' }).reply(200, []);
   const [line] = await ask(service, [REEL]);
   assert.equal(line.metrics.likes.value, 127);
   assert.match(line.warning, /numbers missing/);
@@ -309,7 +343,7 @@ test('a partial first answer is kept, not counted, and flagged', { skip }, async
 });
 
 test('an account-wide stop blames no link, charges nothing, and alerts', { skip }, async () => {
-  checked({ error: { message: 'no money' } }, 402);
+  firstReplies({ error: { message: 'no money' } }, 402);
   const [line] = await ask(service, [REEL]);
   assert.match(line.error, /unavailable/);
   const saved = await row();
@@ -318,7 +352,7 @@ test('an account-wide stop blames no link, charges nothing, and alerts', { skip 
   assert.equal(saved.claim_token, null);
   assert.equal(saved.started_at, null);
   assert.deepEqual(alerts, ['service']);
-  assert.equal(net.count(/instagram-scraper|data-slayer/), 0);
+  assert.equal(net.count(/instagram-scraper|data-slayer|reel-views-checker/), 0);
 });
 
 test('two processes cannot pay for one link: the second is told to ask again', { skip }, async () => {
@@ -360,13 +394,13 @@ const wake = () => service.runDue({ limit: 100, budgetMs: 5000 });
 test('a link becomes due 24 hours after attaching, gets its second fetch, then stops', { skip }, async () => {
   await store.attach([{ key: CODE, url: REEL, alias: REEL }]);
   await planRow([REEL]);
-  checked();
+  firstReplies();
   await ask(service, [REEL]); // First fetch, just now.
   assert.equal((await wake()).claimed, 0);
   await set({ attached_at: hoursAgo(23) });
   assert.equal((await wake()).claimed, 0);
   await set({ attached_at: hoursAgo(25), last_fetched_at: hoursAgo(25) });
-  checked([{ ...CHECKED, likes: 150 }]);
+  firstReplies([{ ...POST, likes: 150 }]);
   const run = await wake();
   assert.deepEqual([run.claimed, run.saved, run.failed], [1, 1, 0]);
   const saved = await row();
@@ -380,7 +414,7 @@ test('a link becomes due 24 hours after attaching, gets its second fetch, then s
 
 test('a link whose first fetch never happened is picked up', { skip }, async () => {
   await due();
-  checked();
+  firstReplies();
   assert.equal((await wake()).saved, 1);
   assert.equal((await row()).history[0].kind, 'first');
 });
@@ -408,13 +442,13 @@ test('a link no longer on any plan row stops costing money', { skip }, async () 
 
 test('a claim left by a crash expires, and the link is picked up again', { skip }, async () => {
   await due({ claimed_until: hoursAgo(1), started_at: hoursAgo(2), claim_token: '00000000-0000-4000-8000-00000000abcd' });
-  checked();
+  firstReplies();
   assert.equal((await wake()).saved, 1);
 });
 
 test('running twice at once never pays twice for a link', { skip }, async () => {
   await due();
-  actors().intercept({ path: /reel-views-checker/, method: 'POST' }).reply(200, [CHECKED]).persist();
+  actors().intercept({ path: FIRST, method: 'POST' }).reply(200, [asReply(POST)]).persist();
   const [a, b] = await Promise.all([wake(), wake()]);
   assert.equal(a.claimed + b.claimed, 1);
   assert.equal(paid(), 1);
@@ -422,7 +456,7 @@ test('running twice at once never pays twice for a link', { skip }, async () => 
 
 test('an account-wide failure stops the run without counting against any link', { skip }, async () => {
   await due();
-  checked({ error: { message: 'no money' } }, 402);
+  firstReplies({ error: { message: 'no money' } }, 402);
   const run = await wake();
   assert.equal(run.stopped, 'service');
   assert.equal(run.failed, 0);
@@ -434,13 +468,13 @@ test('an account-wide failure stops the run without counting against any link', 
 });
 
 test('a held reply on a wake counts as an attempt, so it stops paying', { skip }, async () => {
-  checked();
+  firstReplies();
   await ask(service, [REEL]);
   await planRow([REEL]);
-  const zero = { ...CHECKED, likes: 0, comments: 0, shares: 0, reposts: 0, views: 0 };
+  const zero = { ...POST, likes: 0, comments: 0, shares: 0, reposts: 0, views: 0 };
   for (let i = 1; i <= 3; i++) {
     await set({ attached_at: hoursAgo(25), last_fetched_at: hoursAgo(25), retry_after: null });
-    checked([zero]);
+    firstReplies([zero]);
     assert.equal((await wake()).held, 1);
   }
   const saved = await row();
@@ -451,7 +485,7 @@ test('a held reply on a wake counts as an attempt, so it stops paying', { skip }
 
 test('a wake answers on time even if a fetch is still running', { skip }, async () => {
   await due();
-  actors().intercept({ path: /reel-views-checker/, method: 'POST' }).reply(200, [CHECKED]).delay(300);
+  actors().intercept({ path: FIRST, method: 'POST' }).reply(200, [asReply(POST)]).delay(300);
   const started = Date.now();
   const run = await service.runDue({ limit: 100, budgetMs: 50 });
   assert.ok(Date.now() - started < 280);
@@ -465,11 +499,37 @@ test('a wake answers on time even if a fetch is still running', { skip }, async 
 test('a backlog waits for the next wake', { skip }, async () => {
   const links = ['AAAAAAAAAAA', 'BBBBBBBBBBB', 'CCCCCCCCCCC'].map((c) => [c, `https://www.instagram.com/reel/${c}/`]);
   for (const [c, u] of links) await due({}, c, u);
-  actors().intercept({ path: /reel-views-checker/, method: 'POST' }).reply(200, ({ body }: { body: string }) => JSON.parse(body).urls.map((u: string) => ({ ...CHECKED, shortCode: u.split('/').filter(Boolean).pop() }))).persist();
+  firstAnswersAll();
   const first = await service.runDue({ limit: 2, budgetMs: 5000 });
   assert.equal(first.claimed, 2);
   const second = await service.runDue({ limit: 2, budgetMs: 5000 });
   assert.equal(second.claimed, 1);
+});
+
+test('the backups alert counts links where a source other than the first (postmetrics) ran', { skip }, async () => {
+  const codes = ['AAAAAAAAAAA', 'BBBBBBBBBBB', 'CCCCCCCCCCC', 'DDDDDDDDDDD', 'EEEEEEEEEEE', 'FFFFFFFFFFF'];
+  for (const c of codes) await due({}, c, `https://www.instagram.com/reel/${c}/`);
+  const each = (body: string, p: Record<string, any>) => JSON.parse(body).postUrls.map((u: string) => asReply({ ...p, shortCode: u.split('/').filter(Boolean).pop() }));
+  let gap = false;
+  actors().intercept({ path: FIRST, method: 'POST' }).reply(200, ({ body }: { body: string }) => each(body, gap ? { ...POST, shares: undefined } : POST)).persist();
+  actors().intercept({ path: /instagram-scraper/, method: 'POST' }).reply(200, []).persist();
+  actors().intercept({ path: /data-slayer/, method: 'POST' }).reply(200, ({ body }: { body: string }) => each(body, POST)).persist();
+  // The first source answers every link: nothing counts as a backup, and admins hear nothing.
+  const quiet = await wake();
+  assert.deepEqual([quiet.claimed, quiet.saved, quiet.backupLinks], [6, 6, 0]);
+  assert.deepEqual(quiet.sources, { postmetrics: 6 });
+  assert.ok(!alerts.includes('backups'));
+  // Its answers now miss shares, so the backups run for every link and admins hear.
+  gap = true;
+  for (const c of codes) await set({ attached_at: hoursAgo(25), last_fetched_at: hoursAgo(25) }, c);
+  const run = await wake();
+  assert.deepEqual([run.claimed, run.saved, run.backupLinks], [6, 6, 6]);
+  assert.equal(run.sources.postdetails, 6);
+  assert.equal(run.sources.postmetrics, undefined); // Its partial answer counts as failed, not as an answer.
+  assert.ok(alerts.includes('backups'));
+  const record = (await db.from('instagram_stats_runs').select('backup_links').eq('id', run.runId).single()).data as any;
+  assert.equal(record.backup_links, 6);
+  assert.equal(net.count(/reel-views-checker/), 0); // postdetails answered, so the checker after it in the same job never ran.
 });
 
 test('the schedule warning shows once the last run is over 3 hours old, and alerts only if there are links', { skip }, async () => {
@@ -513,19 +573,19 @@ test('at the limit, many refreshes at once still only let through what fits', { 
 test('history keeps a trace of every fetch and stops at its limit', { skip }, async () => {
   await store.attach([{ key: CODE, url: REEL, alias: REEL }]);
   await set({ history: Array.from({ length: 100 }, (_, i) => ({ at: 'x', kind: 'auto', n: i })) });
-  checked();
+  firstReplies();
   await ask(service, [REEL]);
   const saved = await row();
   assert.equal(saved.history.length, 100);
   assert.equal(saved.history[0].n, 1);
   assert.equal(saved.history.at(-1).kind, 'first');
-  assert.deepEqual(saved.history.at(-1).sources, ['checker']);
+  assert.deepEqual(saved.history.at(-1).sources, ['postmetrics']);
 });
 
 test('nothing in the stats flow writes to a plan row', { skip }, async () => {
   await due();
   const before = (await db.from('media_plan_items').select('*').eq('plan_id', PLAN)).data;
-  checked();
+  firstReplies();
   await wake();
   await ask(service, [REEL], refresh());
   assert.deepEqual((await db.from('media_plan_items').select('*').eq('plan_id', PLAN)).data, before);
@@ -573,7 +633,7 @@ test('a wake that never finished does not count as the cron running', { skip }, 
 
 test('the daily limit is on by default: past it nothing is paid, no link is blamed, and admins hear', { skip }, async () => {
   await db.from('instagram_stats_spend').insert({ day: new Date().toISOString().slice(0, 10), usd: 0.9995 });
-  checked();
+  firstReplies();
   const [line] = await ask(service, [REEL]);
   assert.equal(paid(), 0);
   assert.match(line.error, /Daily limit reached/);
@@ -583,10 +643,10 @@ test('the daily limit is on by default: past it nothing is paid, no link is blam
 });
 
 test('a resent Refresh never pays again for a link whose numbers were held', { skip }, async () => {
-  checked();
+  firstReplies();
   await ask(service, [REEL]);
   const since = refresh();
-  checked([{ ...CHECKED, likes: 10 }]);
+  firstReplies([{ ...POST, likes: 10 }]);
   const [held] = await ask(service, [REEL], since);
   assert.match(held.warning, /changed sharply/);
   assert.equal(paid(), 2);
@@ -598,7 +658,7 @@ test('a resent Refresh never pays again for a link whose numbers were held', { s
   assert.equal(paid(), 2);
   assert.equal((await row()).held_count, 1);
   // A new Refresh may still try it.
-  checked([{ ...CHECKED, likes: 10 }]);
+  firstReplies([{ ...POST, likes: 10 }]);
   await ask(fresh(), [REEL], refresh());
   assert.equal(paid(), 3);
 });
@@ -606,7 +666,7 @@ test('a resent Refresh never pays again for a link whose numbers were held', { s
 test('attaching pays for at most the hourly limit per user, and the scheduled job fetches the rest soon', { skip }, async () => {
   const links = ['AAAAAAAAAAA', 'BBBBBBBBBBB', 'CCCCCCCCCCC'].map((c) => `https://www.instagram.com/reel/${c}/`);
   await planRow(links);
-  actors().intercept({ path: /reel-views-checker/, method: 'POST' }).reply(200, ({ body }: { body: string }) => JSON.parse(body).urls.map((u: string) => ({ ...CHECKED, shortCode: u.split('/').filter(Boolean).pop() }))).persist();
+  firstAnswersAll();
   const lines = await ask(service, links, undefined, [], 1);
   assert.equal(lines.filter((l) => l.done && l.metrics?.views).length, 1);
   assert.equal(lines.filter((l) => /fetched automatically/.test(l.error ?? '')).length, 2);
@@ -624,7 +684,7 @@ test('attaching pays for at most the hourly limit per user, and the scheduled jo
 
 test('a link whose attach fetch failed is not picked up early by the scheduled job', { skip }, async () => {
   await planRow([REEL]);
-  checked({ error: { message: 'no' } }, 400);
+  firstReplies({ error: { message: 'no' } }, 400);
   await ask(service, [REEL]);
   assert.ok((await row()).last_failed_at);
   await set({ retry_after: null });
@@ -646,7 +706,7 @@ test('the scheduled job never pays for a link past a row\'s quantity, the slots 
     await store.attach([{ key: k, url: u, alias: u }]);
     await set({ attached_at: hoursAgo(25) }, k);
   }
-  actors().intercept({ path: /reel-views-checker/, method: 'POST' }).reply(200, ({ body }: { body: string }) => JSON.parse(body).urls.map((u: string) => ({ ...CHECKED, shortCode: u.split('/').filter(Boolean).pop() }))).persist();
+  firstAnswersAll();
   const run = await wake();
   assert.equal(run.claimed, 1);
   assert.equal((await row('HHHHHHHHHHH')).auto_fetches, 0);

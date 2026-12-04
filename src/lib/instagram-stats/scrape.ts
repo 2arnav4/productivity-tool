@@ -56,7 +56,7 @@ export async function scrape(input: string, opts: { noAccount?: boolean; onUpdat
   const sources: Report['sources'] = [];
   const warnings: string[] = [];
   let budgetStopped = false;
-  let notFound = false;
+  let saidGone = false; // A source said the post is gone. It only counts if no source answered with a number: see build().
   let serviceDown = false;
 
   const tryInOrder = async (names: string[], call: (s: Source, name: string) => Promise<SourceAnswer>) => {
@@ -81,7 +81,7 @@ export async function scrape(input: string, opts: { noAccount?: boolean; onUpdat
         }
         if (e instanceof PartialAnswer) answers.set(name, e.answer);
         if (e instanceof PostNotFound) {
-          notFound = true;
+          saidGone = true;
           return false;
         }
       }
@@ -117,19 +117,22 @@ export async function scrape(input: string, opts: { noAccount?: boolean; onUpdat
   //   await Promise.all([postsDone, accountJob]);
   // Backups are never run alongside the first source, so the same numbers are never paid for twice.
   const answered = await tryInOrder([ROUTE.first], (s) => s.post!(link));
-  if (!answered && !notFound && !budgetStopped && !serviceDown) await Promise.all(ROUTE.backup.map((names) => tryInOrder(names, (s) => s.post!(link))));
+  if (!answered && !saidGone && !budgetStopped && !serviceDown) await Promise.all(ROUTE.backup.map((names) => tryInOrder(names, (s) => s.post!(link))));
 
   return build(true);
 
   /** A number we expect on this kind of post is there, or the owner hid it. Photos and carousels often have no views or shares. */
   function hasEverything(metrics: Report['metrics']): boolean {
-    const isVideo = link.kind === 'reel' || TRUST.some((n) => /clips|reel|video/i.test(String(answers.get(n)?.type ?? '')));
+    const isVideo = link.kind === 'reel' || link.kind === 'tv' || TRUST.some((n) => /clips|reel|video|igtv/i.test(String(answers.get(n)?.type ?? '')));
     return (isVideo ? ['views', 'likes', 'comments', 'shares', 'reposts'] : ['likes', 'comments']).every((m) => metrics[m]?.value != null || metrics[m]?.hidden);
   }
 
   /** The report so far. Before the end, it only holds numbers that won't be replaced by a better source. */
   function build(final: boolean): Report {
     const owners = new Set(reported());
+    // The checker runs last, alongside other jobs, so its "gone" can arrive after another source answered. A live answer wins: the post exists.
+    // Mid-run this can still flip to false when a later source answers, never the other way, because a not-found reply sends no update.
+    const notFound = saidGone && ![...answers.values()].some(hasNumber);
     const conflict = isPost && owners.size > 1;
     const notes = [...warnings];
     if (conflict) notes.push(`Sources disagree on who owns this post (${[...owners].join(', ')})`); // PARKED: followers: this also hid followers and following.
