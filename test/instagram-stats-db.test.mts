@@ -467,6 +467,41 @@ test('an account-wide failure stops the run without counting against any link', 
   assert.equal((data as any)[0].stopped, 'service');
 });
 
+// Issue 4: a service error after a source was already paid is a normal failure, so the next wake can't pay for the same answer again.
+test('a paid partial then a backup service error: numbers kept, failure counted, link waits, no repeat payment on the next wake', { skip }, async () => {
+  await due();
+  firstReplies([{ ...POST, shares: undefined }]); // Paid, with a gap: the backups start.
+  actors().intercept({ path: /instagram-scraper/, method: 'POST' }).reply(200, [{ shortCode: CODE, ownerUsername: 'owner1', likesCount: 128, commentsCount: 16, videoPlayCount: 7500 }]);
+  actors().intercept({ path: /data-slayer/, method: 'POST' }).reply(503, { error: { message: 'down' } });
+  const run = await wake();
+  assert.deepEqual([run.stopped, run.failed, run.saved], [null, 1, 0]);
+  const saved = await row();
+  assert.deepEqual([saved.fail_count, saved.gave_up, saved.claim_token, saved.complete], [1, false, null, false]);
+  assert.equal(saved.report.metrics.likes.value, 128); // What was paid for is kept.
+  assert.ok(new Date(saved.retry_after).getTime() > Date.now() + 25 * 60_000); // Waits about 30 minutes.
+  assert.deepEqual(alerts, ['service']);
+  const before = paid();
+  assert.equal((await wake()).claimed, 0); // The next wake doesn't pick it up, so nothing is paid again.
+  assert.equal(paid(), before);
+});
+
+test('a backup service error that never clears: at most 5 paid wakes, then the link gives up and stops paying', { skip }, async () => {
+  await due();
+  const perWake: number[] = [];
+  for (let i = 0; i < 7; i++) {
+    firstReplies([{ ...POST, shares: undefined }]);
+    actors().intercept({ path: /instagram-scraper/, method: 'POST' }).reply(200, [{ shortCode: CODE, ownerUsername: 'owner1', likesCount: 128, commentsCount: 16, videoPlayCount: 7500 }]);
+    actors().intercept({ path: /data-slayer/, method: 'POST' }).reply(503, { error: { message: 'down' } });
+    const before = paid();
+    await wake();
+    perWake.push(paid() - before);
+    await set({ retry_after: hoursAgo(1), last_fetched_at: hoursAgo(13) }); // Time passes: every wait is over.
+  }
+  assert.deepEqual(perWake, [3, 3, 3, 3, 3, 0, 0]);
+  const saved = await row();
+  assert.deepEqual([saved.fail_count, saved.gave_up], [5, true]);
+});
+
 test('a held reply on a wake counts as an attempt, so it stops paying', { skip }, async () => {
   firstReplies();
   await ask(service, [REEL]);

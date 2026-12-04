@@ -1022,3 +1022,51 @@ test(`seeded random replies (seed ${SEED}, ${RUNS} runs): no invented number, no
   // The run reached every path it claims to cover.
   for (const [path, n] of Object.entries(seen)) assert.ok(n > 0, `seed ${SEED} never reached: ${path}`);
 });
+
+// ---- Issue 4: a service error after a source was paid ----
+/** One link through the real service and scrape, with a store kept in memory. Records what the service did with the link. */
+async function fetchOnce() {
+  const did: string[] = [];
+  const alerts: string[] = [];
+  const record = { key: CODE, url: REEL, aliases: [REEL], attachedAt: '2026-01-01T00:00:00Z', report: null, complete: false, lastFetchedAt: null, autoFetches: 0, startedAt: null, claimedUntil: null, claimToken: 't', lastFailedAt: null, lastError: null, failCount: 0, gaveUp: false, retryAfter: null, heldCount: 0, suspect: null, history: [] };
+  const store = {
+    startRun: async () => 1, finishRun: async () => {}, claimDue: async () => [record], reserveSpend: async () => true, saveSuspect: async () => true,
+    takeRefresh: async () => ({ allowed: true, at: null, retrySeconds: 0 }),
+    release: async () => void did.push('release'),
+    saveFetch: async (_k: string, _t: string, r: any, _kind: string, complete: boolean) => (did.push(`save:${complete}:${r.metrics.likes?.value}`), true),
+    saveFailure: async (_k: string, _t: string, message: string) => (did.push(`failure:${message}`), true),
+  } as any;
+  const service = createStatsService({ store, alert: async (_k, text) => void alerts.push(text) });
+  const run = await service.runDue({ limit: 1, budgetMs: 5000 });
+  return { run, did, alerts };
+}
+
+test('issue 4: a paid partial then a backup 503 is a normal failure, not let go: numbers kept, failure noted, honest alert', async () => {
+  pm(pmMetrics(pmWithout('share_count'))); // Paid, with a gap.
+  live([{ ...LIVE, likesCount: 128 }]); // Paid.
+  shares({ error: { message: 'down' } }, 503); // The service fails.
+  const { run, did, alerts } = await fetchOnce();
+  assert.deepEqual([run.stopped, run.failed], [null, 1]);
+  assert.ok(!did.includes('release'), 'a paid answer must not be let go: the next wake would pay for it again');
+  assert.deepEqual(did, ['save:false:128', 'failure:Fetching unavailable right now. Please retry later']);
+  assert.equal(alerts.length, 1);
+  assert.doesNotMatch(alerts[0], /Nothing was charged/);
+  net.assertAllUsed();
+});
+
+test('issue 4: a service error before anything answered is still let go for free, and says nothing was charged', async () => {
+  pm({ error: { message: 'no money' } }, 402);
+  const { run, did, alerts } = await fetchOnce();
+  assert.deepEqual([run.stopped, run.failed], ['service', 0]);
+  assert.deepEqual(did, ['release']);
+  assert.match(alerts[0], /Nothing was charged/);
+  assert.equal(net.count(/instagram-scraper|data-slayer|reel-views-checker/), 0);
+});
+
+test('issue 4: a partial with no number at all, then a 503, is let go (nothing usable was bought)', async () => {
+  pm(pmMetrics({}));
+  live({ error: { message: 'down' } }, 503);
+  shares({ error: { message: 'down' } }, 503);
+  const { did } = await fetchOnce();
+  assert.deepEqual(did, ['release']);
+});

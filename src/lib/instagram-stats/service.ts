@@ -190,13 +190,16 @@ export function createStatsService({ store, scrapeFn = scrape, resolveLink = res
           await stored('let go of a link', () => store.release(key, token));
           throw new RefusedLink(NO_STORAGE);
         }
-        // Out of money, a bad key or the service being down says nothing about this link, and wasn't charged.
-        if (report.serviceDown) {
+        const hasNumber = Object.values(report.metrics).some((m) => m.value != null);
+        // Out of money, a bad key or the service being down says nothing about this link. If no source answered, nothing was charged, so the link is let go without waiting.
+        if (report.serviceDown && !hasNumber) {
           await stored('let go of a link', () => store.release(key, token));
           void alert('service', 'Instagram stats could not fetch anything: the scraping service refused or failed. Nothing was charged and no link was marked as failed. Check the key and the account balance.');
           return { report: withKept(report, record), key, savedAt: record.lastFetchedAt, warning: warningFor(report, record, []), outcome: 'service' };
         }
-        const hasNumber = Object.values(report.metrics).some((m) => m.value != null);
+        // WHY: a source already answered, so it was paid for. Letting go here would pay for the same answer again every run while the service stays down.
+        // It is a normal failure instead (below): the numbers are kept, the link waits longer each time and gives up after MAX_FAILURES.
+        if (report.serviceDown) void alert('service', 'Instagram stats: the scraping service refused or failed partway through a fetch. The sources that answered first were charged, their numbers were kept, and the link will be retried later. Check the key and the account balance.');
         // An answer that lost a number we already had isn't complete, whatever kind of post it looks like.
         const lost = record.report ? TABLE_METRICS.filter((m) => record.report!.metrics[m]?.value != null && report.metrics[m]?.value == null && !report.metrics[m]?.hidden) : [];
         const complete = hasNumber && report.complete === true && !lost.length;

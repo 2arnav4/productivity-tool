@@ -34,7 +34,7 @@ export interface Report {
   warnings: string[];
   budgetStopped?: boolean; // Today's spending limit stopped a source from running.
   notFound?: boolean; // The post doesn't exist or can't be seen, so no backup was paid for.
-  serviceDown?: boolean; // The whole service refused or failed, so no link is to blame and nothing was charged.
+  serviceDown?: boolean; // The whole service refused or failed, so no link is to blame. A source that answered before it was still charged.
   complete?: boolean; // Every job that ran got an answer, so a gap is a real gap and not a failed source.
 }
 
